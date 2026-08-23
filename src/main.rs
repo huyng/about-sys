@@ -6,6 +6,8 @@ use std::fs;
 #[cfg(unix)]
 use libc;
 
+const LINE_WIDTH: usize = 64;
+
 struct SystemInfo {
     os_name:       String,
     os_version:    String,
@@ -701,6 +703,46 @@ fn format_bytes(bytes: u64) -> String {
     if idx == 0 { format!("{} B", bytes) } else { format!("{:.1} {}", val, units[idx]) }
 }
 
+/// Wraps a value string so each line fits within LINE_WIDTH - indent columns.
+/// Breaks at the last space within the limit; hard-wraps if there is no space.
+fn wrap_value(value: &str, indent: usize) -> String {
+    let avail = LINE_WIDTH.saturating_sub(indent);
+    if value.chars().count() <= avail {
+        return value.to_string();
+    }
+    let pad = " ".repeat(indent);
+    let mut lines: Vec<String> = Vec::new();
+    let mut remaining = value;
+    while !remaining.is_empty() {
+        if remaining.chars().count() <= avail {
+            lines.push(remaining.to_string());
+            break;
+        }
+        // byte index just past the `avail`-th character — hard-wrap limit
+        let hard = remaining.char_indices().nth(avail).map(|(i, _)| i).unwrap_or(remaining.len());
+        // prefer a soft break at the last space before the hard limit
+        let split = match remaining[..hard].rfind(' ') {
+            Some(pos) if pos > 0 => pos,
+            _ => hard,
+        };
+        lines.push(remaining[..split].to_string());
+        remaining = remaining[split..].trim_start_matches(' ');
+    }
+    lines.join(&format!("\n{}", pad))
+}
+
+/// Truncates s to at most max chars, appending '…' if shortened.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let end = s.char_indices()
+        .nth(max.saturating_sub(1))
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    format!("{}…", &s[..end])
+}
+
 fn print_system_info(info: &SystemInfo) {
     println!("╔══════════════════════════════════════════════════════════════╗");
     println!("║                    SYSTEM INFORMATION                        ║");
@@ -710,13 +752,13 @@ fn print_system_info(info: &SystemInfo) {
     // Labels are padded to 21 chars so values start at the same column.
     // 🖥️ and ⚠️ get an extra space — their variation selector may render
     // 1-column wide instead of 2 in some terminals.
-    println!("🖥️ Hostname:            {}", info.hostname);
-    println!("🧮 Operating System:    {}", info.os_name);
+    println!("🖥️ Hostname:            {}", wrap_value(&info.hostname, 24));
+    println!("🧮 Operating System:    {}", wrap_value(&info.os_name, 24));
     if !info.os_version.is_empty() {
-        println!("📌 OS Version:          {}", info.os_version);
+        println!("📌 OS Version:          {}", wrap_value(&info.os_version, 24));
     }
     if !info.distribution.is_empty() && info.distribution != info.os_name {
-        println!("📦 Distribution:        {}", info.distribution);
+        println!("📦 Distribution:        {}", wrap_value(&info.distribution, 24));
     }
     if info.is_termux    { println!("📱 Termux Environment:  Yes"); }
     if info.is_jailbroken { println!("⚠️  Jailbroken:          Yes"); }
@@ -727,9 +769,9 @@ fn print_system_info(info: &SystemInfo) {
         println!("⚡ CPU Speed:           {}", format_cpu_speed(info.cpu_speed_mhz));
     }
     if !info.gpu_names.is_empty() {
-        println!("🎨 GPU:                 {}", info.gpu_names[0]);
+        println!("🎨 GPU:                 {}", wrap_value(&info.gpu_names[0], 24));
         for gpu in &info.gpu_names[1..] {
-            println!("                        {}", gpu);
+            println!("                        {}", wrap_value(gpu, 24));
         }
     }
     println!("🧠 Total RAM:           {}", format_bytes(info.ram));
@@ -739,9 +781,41 @@ fn print_system_info(info: &SystemInfo) {
             format_bytes(info.disk_used), format_bytes(info.disk_total), pct);
     }
     if !info.ip_addresses.is_empty() {
-        println!("🌐 IP Addresses:        {}", info.ip_addresses[0]);
-        for addr in &info.ip_addresses[1..] {
-            println!("                        {}", addr);
+        // Parse "interface=address" strings and detect address family
+        let entries: Vec<(&str, &str, &str)> = info.ip_addresses.iter()
+            .filter_map(|s| s.split_once('='))
+            .map(|(iface, addr)| (iface, addr, if addr.contains(':') { "IPv6" } else { "IPv4" }))
+            .collect();
+
+        // Column widths — at least as wide as the header labels.
+        // Total table content must fit in LINE_WIDTH - 24 (indent) = 40 cols.
+        // Layout: iface_w + 2 + addr_display_w = 40  →  iface_w + addr_display_w = 38
+        // addr_display_w includes the " (IPv4)"/" (IPv6)" suffix (7 chars).
+        const SUFFIX_LEN: usize = 7; // " (IPv4)".len()
+        const TABLE_COLS: usize = LINE_WIDTH - 24 - 2; // = 38
+
+        let iface_w_nat        = entries.iter().map(|(i, _, _)| i.len()).max().unwrap_or(0).max("Interface".len());
+        let addr_display_w_nat = entries.iter().map(|(_, a, _)| a.len() + SUFFIX_LEN).max().unwrap_or(0).max("Address".len());
+
+        // Shrink address column first (usually the longer one), then interface.
+        let (iface_w, addr_display_w) = if iface_w_nat + addr_display_w_nat <= TABLE_COLS {
+            (iface_w_nat, addr_display_w_nat)
+        } else if iface_w_nat <= TABLE_COLS / 3 {
+            (iface_w_nat, TABLE_COLS - iface_w_nat)
+        } else {
+            let iface_w = TABLE_COLS / 3;
+            (iface_w, TABLE_COLS - iface_w)
+        };
+
+        // 24 spaces — same indent used by all continuation value lines
+        let pad = "                        ";
+        println!("🌐 IP Addresses:");
+        println!("{}{:<iface_w$}  Address", pad, "Interface");
+        println!("{}{}  {}", pad, "─".repeat(iface_w), "─".repeat(addr_display_w));
+        for (iface, addr, typ) in &entries {
+            let suffix = if *typ == "IPv6" { " (IPv6)" } else { " (IPv4)" };
+            let addr_str = format!("{}{}", truncate(addr, addr_display_w.saturating_sub(SUFFIX_LEN)), suffix);
+            println!("{}{:<iface_w$}  {}", pad, truncate(iface, iface_w), addr_str);
         }
     }
 }
