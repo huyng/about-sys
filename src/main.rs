@@ -493,12 +493,72 @@ fn sysctl_string(name: &[u8]) -> Option<String> {
 }
 
 fn detect_cpu_name() -> String {
-    match std::env::consts::OS {
+    let raw = match std::env::consts::OS {
         "linux" | "android" => detect_cpu_name_linux(),
         "macos" | "ios"     => detect_cpu_name_macos(),
         "windows"           => detect_cpu_name_windows(),
         _                   => String::new(),
+    };
+    clean_cpu_name(&raw)
+}
+
+/// Tidies an OS CPU brand string for display.
+///
+/// Drops the (R)/(TM) marks, the clock suffix and filler words such as "CPU" or
+/// "Processor", so "Intel(R) Core(TM) i5-4460  CPU @ 3.20GHz" becomes
+/// "Intel Core i5-4460". The clock is reported separately by the CPU Speed line.
+///
+/// Args:
+///     raw: The brand string exactly as the platform reported it.
+///
+/// Returns:
+///     The tidied name, or an empty string when nothing usable is left.
+fn clean_cpu_name(raw: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    for token in raw.split_whitespace() {
+        // The clock runs to the end of the string, so stop here.
+        if token.starts_with('@') {
+            break;
+        }
+        let token = strip_brand_marks(token);
+        // Filler words carry no model information.
+        let bare = token.trim_matches(|c| c == '(' || c == ')');
+        if bare.eq_ignore_ascii_case("cpu") || bare.eq_ignore_ascii_case("processor") {
+            continue;
+        }
+        if !token.is_empty() {
+            words.push(token);
+        }
     }
+    let cleaned = words.join(" ");
+    // A string that was nothing but filler still beats an empty line.
+    if cleaned.is_empty() { raw.trim().to_string() } else { cleaned }
+}
+
+/// Removes the (R) and (TM) trademark marks from a single token.
+///
+/// Args:
+///     token: One whitespace-separated word, possibly containing a mark.
+///
+/// Returns:
+///     The token without trademark marks; other parenthesised text is kept.
+fn strip_brand_marks(token: &str) -> String {
+    let mut out       = String::new();
+    let mut remaining = token;
+    while let Some(open) = remaining.find('(') {
+        let Some(close) = remaining[open..].find(')') else {
+            break;
+        };
+        let close = open + close;
+        let inner = &remaining[open + 1..close];
+        out.push_str(&remaining[..open]);
+        if !inner.eq_ignore_ascii_case("r") && !inner.eq_ignore_ascii_case("tm") {
+            out.push_str(&remaining[open..=close]);
+        }
+        remaining = &remaining[close + 1..];
+    }
+    out.push_str(remaining);
+    out
 }
 
 // x86 /proc/cpuinfo carries "model name", which already includes the vendor.
@@ -588,17 +648,31 @@ fn detect_cpu_name_macos() -> String {
 
 // Win32_Processor.Name is the full brand string, e.g. "Intel(R) Core(TM) i7-1165G7".
 fn detect_cpu_name_windows() -> String {
-    let Ok(output) = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "(Get-CimInstance Win32_Processor).Name",
-        ])
+    win32_processor_field("Name").unwrap_or_default()
+}
+
+/// Reads one Win32_Processor property through PowerShell and returns its first line.
+///
+/// Args:
+///     property: A Win32_Processor property name, such as "Name". Must be a literal
+///         from this file; it is pasted into the script text.
+///
+/// Returns:
+///     The first non-empty output line, or None when PowerShell fails or prints nothing.
+fn win32_processor_field(property: &str) -> Option<String> {
+    let script = format!("(Get-CimInstance Win32_Processor).{}", property);
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
         .output()
-    else {
-        return String::new();
-    };
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    // One line per socket, so the first is enough for a single-line display.
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .find(|line| !line.is_empty())
 }
 
 // --- CPU Speed ---
@@ -607,8 +681,17 @@ fn detect_cpu_speed() -> f64 {
     match std::env::consts::OS {
         "linux" | "android" => detect_cpu_speed_linux(),
         "macos" | "ios"     => detect_cpu_speed_macos(),
+        "windows"           => detect_cpu_speed_windows(),
         _                   => 0.0,
     }
+}
+
+// MaxClockSpeed is already reported in MHz. Needed because the CPU name no longer
+// carries the clock, so this line is the only place Windows shows it.
+fn detect_cpu_speed_windows() -> f64 {
+    win32_processor_field("MaxClockSpeed")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0.0)
 }
 
 // Prefers the cpufreq max-frequency sysfs file (kHz).
