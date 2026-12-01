@@ -33,7 +33,7 @@ Information displayed:
 📦 Distribution:        Ubuntu 26.04 LTS
 🔧 Architecture:        amd64
 📊 Endianness:          Little Endian
-💻 CPU Cores:           10
+💻 CPU Cores:           10 (Apple M1 Pro)
 🖱️ GPU:                 AMD GPU
 🧠 Total RAM:           32.0 GB (DDR4-3200)
 💾 Disk Usage:          40.8 GB / 118.4 GB (34%)

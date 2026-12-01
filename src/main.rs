@@ -15,6 +15,7 @@ struct SystemInfo {
     arch:          String,
     // endianness:    &'static str,
     cpu_cores:     usize,
+    cpu_name:      String,
     cpu_speed_mhz: f64,
     ram:           u64,
     ram_type:      String,
@@ -42,6 +43,7 @@ fn get_system_info() -> SystemInfo {
         os_version:    String::new(),
         distribution:  String::new(),
         cpu_speed_mhz: 0.0,
+        cpu_name:      String::new(),
         ram:           0,
         ram_type:      String::new(),
         is_termux:     false,
@@ -66,6 +68,7 @@ fn get_system_info() -> SystemInfo {
     info.ip_addresses  = get_ip_addresses();
     info.gpu_names     = detect_gpu_names();
     info.cpu_speed_mhz = detect_cpu_speed();
+    info.cpu_name      = detect_cpu_name();
     info.ram           = detect_ram();
     info.ram_type      = detect_ram_type();
     let (disk_total, disk_used) = detect_disk_usage();
@@ -450,6 +453,154 @@ fn check_jailbreak() -> bool {
     .any(|p| std::path::Path::new(p).exists())
 }
 
+// --- CPU ---
+
+/// Reads a `sysctlbyname` value of the requested type, or None when unavailable.
+/// Apple-only: the symbol does not exist on other platforms, so the whole helper is
+/// compiled out and every call site sits inside a matching #[cfg] block.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn sysctl_raw(name: &[u8], out: *mut libc::c_void, size: &mut usize) -> bool {
+    unsafe {
+        libc::sysctlbyname(
+            name.as_ptr() as *const libc::c_char,
+            out,
+            size,
+            std::ptr::null_mut(),
+            0,
+        ) == 0
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn sysctl_u64(name: &[u8]) -> Option<u64> {
+    let mut value: u64 = 0;
+    let mut size       = std::mem::size_of::<u64>();
+    let out            = &mut value as *mut u64 as *mut libc::c_void;
+    if sysctl_raw(name, out, &mut size) && value > 0 { Some(value) } else { None }
+}
+
+/// Reads a `sysctlbyname` C string, such as machdep.cpu.brand_string.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn sysctl_string(name: &[u8]) -> Option<String> {
+    let mut buf = [0u8; 256];
+    let mut size = buf.len();
+    let out      = buf.as_mut_ptr() as *mut libc::c_void;
+    if !sysctl_raw(name, out, &mut size) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf).trim_end_matches('\0').trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn detect_cpu_name() -> String {
+    match std::env::consts::OS {
+        "linux" | "android" => detect_cpu_name_linux(),
+        "macos" | "ios"     => detect_cpu_name_macos(),
+        "windows"           => detect_cpu_name_windows(),
+        _                   => String::new(),
+    }
+}
+
+// x86 /proc/cpuinfo carries "model name", which already includes the vendor.
+// ARM kernels usually omit it, so fall back to board names, then the implementer code.
+fn detect_cpu_name_linux() -> String {
+    let mut implementer = String::new();
+    let mut hardware    = String::new();
+    if let Ok(content) = fs::read_to_string("/proc/cpuinfo") {
+        if let Some(name) = parse_cpuinfo_name(&content, &mut hardware, &mut implementer) {
+            return name;
+        }
+        if !hardware.is_empty() {
+            return hardware;
+        }
+    }
+    // Raspberry Pi and similar boards name themselves in the device tree.
+    if let Ok(model) = fs::read_to_string("/proc/device-tree/model") {
+        let model = model.trim_end_matches('\0').trim().to_string();
+        if !model.is_empty() {
+            return model;
+        }
+    }
+    // Last resort: a vendor name from the implementer code. Empty when unknown.
+    arm_implementer_name(&implementer).unwrap_or("").to_string()
+}
+
+/// Returns "model name" when present, and fills in the ARM fallbacks the caller
+/// needs afterwards. Reports None when this kernel has no per-CPU model string.
+fn parse_cpuinfo_name(
+    content: &str,
+    hardware: &mut String,
+    implementer: &mut String,
+) -> Option<String> {
+    for line in content.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "model name" if !value.is_empty() => return Some(value.to_string()),
+            "Hardware" if !value.is_empty() => *hardware = value.to_string(),
+            "CPU implementer" if !value.is_empty() => *implementer = value.to_string(),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Maps the ARM "CPU implementer" code from /proc/cpuinfo to a vendor name.
+fn arm_implementer_name(code: &str) -> Option<&'static str> {
+    match code.to_ascii_lowercase().as_str() {
+        "0x41" => Some("ARM"),
+        "0x42" => Some("Broadcom"),
+        "0x43" => Some("Cavium"),
+        "0x48" => Some("HiSilicon"),
+        "0x4e" => Some("NVIDIA"),
+        "0x51" => Some("Qualcomm"),
+        "0x53" => Some("Samsung"),
+        "0x61" => Some("Apple"),
+        "0xc8" => Some("Marvell"),
+        _      => None,
+    }
+}
+
+// brand_string gives "Apple M1 Pro" on Apple Silicon and the full Intel brand
+// string on Intel Macs. system_profiler's "Chip:" line is the fallback.
+fn detect_cpu_name_macos() -> String {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        if let Some(brand) = sysctl_string(b"machdep.cpu.brand_string\0") {
+            return brand;
+        }
+    }
+    let Ok(output) = std::process::Command::new("system_profiler")
+        .arg("SPHardwareDataType")
+        .output()
+    else {
+        return String::new();
+    };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(chip) = line.trim().strip_prefix("Chip: ") {
+            return chip.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+// Win32_Processor.Name is the full brand string, e.g. "Intel(R) Core(TM) i7-1165G7".
+fn detect_cpu_name_windows() -> String {
+    let Ok(output) = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-CimInstance Win32_Processor).Name",
+        ])
+        .output()
+    else {
+        return String::new();
+    };
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
 // --- CPU Speed ---
 
 fn detect_cpu_speed() -> f64 {
@@ -487,20 +638,6 @@ fn detect_cpu_speed_linux() -> f64 {
 fn detect_cpu_speed_macos() -> f64 {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        fn sysctl_u64(name: &[u8]) -> Option<u64> {
-            let mut freq: u64 = 0;
-            let mut size      = std::mem::size_of::<u64>();
-            let ret = unsafe {
-                libc::sysctlbyname(
-                    name.as_ptr() as *const libc::c_char,
-                    &mut freq as *mut u64 as *mut libc::c_void,
-                    &mut size,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            if ret == 0 && freq > 0 { Some(freq) } else { None }
-        }
         if let Some(f) = sysctl_u64(b"hw.cpufrequency_max\0")           { return f as f64 / 1_000_000.0; }
         if let Some(f) = sysctl_u64(b"hw.perflevel0.cpufrequency_max\0") { return f as f64 / 1_000_000.0; }
     }
@@ -950,7 +1087,11 @@ fn print_system_info(info: &SystemInfo) {
     if info.is_jailbroken { println!("⚠️  Jailbroken:          Yes"); }
     println!("🔧 Architecture:        {}", info.arch);
     // println!("📊 Endianness:          {}", info.endianness);
-    println!("💻 CPU Cores:           {}", info.cpu_cores);
+    let mut cpu_line = info.cpu_cores.to_string();
+    if !info.cpu_name.is_empty() {
+        cpu_line = format!("{} ({})", cpu_line, info.cpu_name);
+    }
+    println!("💻 CPU Cores:           {}", wrap_value(&cpu_line, 24));
     if info.cpu_speed_mhz > 0.0 {
         println!("⚡ CPU Speed:           {}", format_cpu_speed(info.cpu_speed_mhz));
     }
