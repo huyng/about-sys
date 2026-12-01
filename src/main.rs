@@ -8,6 +8,14 @@ use libc;
 
 const LINE_WIDTH: usize = 70;
 
+/// Indent used by the multi-line tables (disks, IP addresses). Four spaces rather
+/// than a tab: a tab renders to the terminal's next tab stop (usually 8 columns),
+/// so spaces are the only way to guarantee the indent stays this narrow.
+const TABLE_INDENT: &str = "    ";
+
+/// Columns the table indent occupies, used when budgeting line width.
+const TABLE_INDENT_WIDTH: usize = 4;
+
 struct SystemInfo {
     os_name:       String,
     os_version:    String,
@@ -23,8 +31,7 @@ struct SystemInfo {
     is_termux:     bool,
     is_jailbroken: bool,
     ip_addresses:  Vec<String>,
-    disk_total:    u64,
-    disk_used:     u64,
+    disks:         Vec<DiskUsage>,
     gpu_names:     Vec<String>,
 }
 
@@ -49,8 +56,7 @@ fn get_system_info() -> SystemInfo {
         is_termux:     false,
         is_jailbroken: false,
         ip_addresses:  Vec::new(),
-        disk_total:    0,
-        disk_used:     0,
+        disks:         Vec::new(),
         gpu_names:     Vec::new(),
     };
 
@@ -71,9 +77,7 @@ fn get_system_info() -> SystemInfo {
     info.cpu_name      = detect_cpu_name();
     info.ram           = detect_ram();
     info.ram_type      = detect_ram_type();
-    let (disk_total, disk_used) = detect_disk_usage();
-    info.disk_total = disk_total;
-    info.disk_used  = disk_used;
+    info.disks         = detect_disks();
     info
 }
 
@@ -1066,39 +1070,352 @@ fn detect_gpu_names_windows() -> Vec<String> {
 
 // --- Disk ---
 
-// Returns (total_bytes, used_bytes) for the root filesystem (or C:\ on Windows).
-fn detect_disk_usage() -> (u64, u64) {
+/// Space used on one mounted filesystem.
+struct DiskUsage {
+    /// Where the filesystem is mounted, such as "/" or "D:".
+    mount: String,
+    /// Capacity in bytes; always greater than zero for a reported filesystem.
+    total: u64,
+    /// Bytes in use, or 0 when the filesystem was mounted empty.
+    used:  u64,
+}
+
+fn detect_disks() -> Vec<DiskUsage> {
+    let disks = match std::env::consts::OS {
+        "linux" | "android" => detect_disks_linux(),
+        "macos"             => detect_disks_macos(),
+        "windows"           => detect_disks_windows(),
+        _                   => Vec::new(),
+    };
+    // Stable order regardless of mount table ordering.
+    let mut disks = disks;
+    disks.sort_by(|a, b| a.mount.cmp(&b.mount));
+    disks
+}
+
+/// Filesystem types that hold no real storage, so listing them would only add noise.
+/// Also covers squashfs (snap packages) which mounts one read-only image per app.
+fn is_pseudo_filesystem(fstype: &str) -> bool {
+    matches!(
+        fstype,
+        "proc"
+            | "sysfs"
+            | "devtmpfs"
+            | "devfs"
+            | "devpts"
+            | "tmpfs"
+            | "ramfs"
+            | "cgroup"
+            | "cgroup2"
+            | "pstore"
+            | "securityfs"
+            | "debugfs"
+            | "tracefs"
+            | "configfs"
+            | "fusectl"
+            | "mqueue"
+            | "hugetlbfs"
+            | "bpf"
+            | "autofs"
+            | "binfmt_misc"
+            | "nsfs"
+            | "rpc_pipefs"
+            | "selinuxfs"
+            | "efivarfs"
+            | "squashfs"
+            | "none"
+    )
+}
+
+/// Reads capacity and usage for a single mount point.
+///
+/// Args:
+///     path: The mount point to measure.
+///
+/// Returns:
+///     (total_bytes, used_bytes), or None when the path cannot be measured or
+///     reports zero capacity.
+fn disk_usage_at(_path: &str) -> Option<(u64, u64)> {
     // statvfs is POSIX — confined inside #[cfg] so this function compiles everywhere.
     #[cfg(unix)]
     unsafe {
+        let c_path = std::ffi::CString::new(_path).ok()?;
         let mut stat: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(b"/\0".as_ptr() as *const libc::c_char, &mut stat) == 0 {
-            let total = stat.f_frsize as u64 * stat.f_blocks as u64;
-            let free  = stat.f_frsize as u64 * stat.f_bfree  as u64;
-            return (total, total - free);
+        if libc::statvfs(c_path.as_ptr(), &mut stat) != 0 {
+            return None;
         }
+        let total = stat.f_frsize as u64 * stat.f_blocks as u64;
+        let free  = stat.f_frsize as u64 * stat.f_bfree as u64;
+        if total == 0 {
+            return None;
+        }
+        return Some((total, total.saturating_sub(free)));
     }
+    #[allow(unreachable_code)]
+    None
+}
+
+// /proc/mounts lists every mount, so pseudo filesystems are filtered out and repeated
+// devices are collapsed — a device mounted at several paths is one drive.
+fn detect_disks_linux() -> Vec<DiskUsage> {
+    let Ok(content) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+
+    let mut disks: Vec<DiskUsage> = Vec::new();
+    let mut seen_devices: Vec<String>  = Vec::new();
+
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        let device = fields.next();
+        let mount  = fields.next();
+        let fstype = fields.next();
+        let (Some(device), Some(mount), Some(fstype)) = (device, mount, fstype) else {
+            continue;
+        };
+        if is_pseudo_filesystem(fstype) || seen_devices.iter().any(|seen| seen == device) {
+            continue;
+        }
+        let mount = unescape_mount_path(mount);
+        // Bind-mounted single files (/etc/hosts and friends, common in containers)
+        // are not drives.
+        if !fs::metadata(&mount).map(|meta| meta.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Some((total, used)) = disk_usage_at(&mount) else {
+            continue;
+        };
+        seen_devices.push(device.to_string());
+        disks.push(DiskUsage { mount, total, used });
+    }
+    disks
+}
+
+/// Expands the octal escapes /proc/mounts uses for spaces and control characters.
+///
+/// Args:
+///     path: A mount point taken straight from /proc/mounts.
+///
+/// Returns:
+///     The path with escapes such as \040 turned back into spaces.
+fn unescape_mount_path(path: &str) -> String {
+    let mut out = String::new();
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        // Escapes are always three octal digits.
+        let digits: String = chars.clone().take(3).collect();
+        if digits.len() == 3 && digits.chars().all(|d| ('0'..='7').contains(&d)) {
+            if let Ok(byte) = u8::from_str_radix(&digits, 8) {
+                out.push(byte as char);
+                for _ in 0..3 {
+                    chars.next();
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Mount points on macOS that hold no user storage of their own.
+///
+/// Covers the two cases where a real filesystem exists but should not be listed:
+/// APFS splits the boot volume into /System/Volumes entries that repeat the same
+/// usage, and Xcode mounts its simulator runtimes as disk images under
+/// /Library/Developer. Those images are backed by a .dmg on another volume, so
+/// they are not separate drives.
+///
+/// Args:
+///     mount: The mount point path from the filesystem table.
+///
+/// Returns:
+///     True when the mount should be left out of the disk list.
+/// Compiled for tests too, so the path rules can be checked on any platform.
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_internal_mount(mount: &str) -> bool {
+    // Disc images mounted by tooling: Xcode runtimes, and the per-user copies that
+    // CoreSimulator creates under ~/Library/Developer.
+    if mount.starts_with("/Library/Developer/")
+        || mount.contains("/Library/Developer/CoreSimulator/")
+    {
+        return true;
+    }
+    mount.starts_with("/System/Volumes/")
+}
+
+// getfsstat is the Apple equivalent of /proc/mounts. It cannot fail on permissions,
+// so one call for the count and one for the entries is enough.
+fn detect_disks_macos() -> Vec<DiskUsage> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let count = libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT);
+        if count <= 0 {
+            return Vec::new();
+        }
+        let mut buf: Vec<libc::statfs> = (0..count).map(|_| std::mem::zeroed()).collect();
+        let size  = count as usize * std::mem::size_of::<libc::statfs>();
+        let count = libc::getfsstat(buf.as_mut_ptr(), size as libc::c_int, libc::MNT_NOWAIT);
+        if count <= 0 {
+            return Vec::new();
+        }
+
+        let mut disks: Vec<DiskUsage> = Vec::new();
+        let mut seen_devices: Vec<String> = Vec::new();
+
+        for entry in buf.iter().take(count as usize) {
+            let fstype = CStr::from_ptr(entry.f_fstypename.as_ptr()).to_string_lossy();
+            let mount  = CStr::from_ptr(entry.f_mntonname.as_ptr()).to_string_lossy().to_string();
+            let device = CStr::from_ptr(entry.f_mntfromname.as_ptr()).to_string_lossy().to_string();
+            if is_pseudo_filesystem(&fstype) || seen_devices.iter().any(|seen| seen == &device) {
+                continue;
+            }
+            if is_macos_internal_mount(&mount) {
+                continue;
+            }
+            let total = entry.f_bsize as u64 * entry.f_blocks as u64;
+            let free  = entry.f_bsize as u64 * entry.f_bfree as u64;
+            if total == 0 {
+                continue;
+            }
+            seen_devices.push(device);
+            disks.push(DiskUsage { mount, total, used: total.saturating_sub(free) });
+        }
+        return disks;
+    }
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
+// GetLogicalDrives returns one bit per assigned drive letter. Network and optical
+// drives are skipped because they are often empty or stall on an unreachable share.
+fn detect_disks_windows() -> Vec<DiskUsage> {
     #[cfg(target_os = "windows")]
     unsafe {
         extern "system" {
+            fn GetLogicalDrives() -> u32;
+            fn GetDriveTypeA(root_path: *const i8) -> u32;
             fn GetDiskFreeSpaceExA(path: *const i8, free_available: *mut u64,
                 total: *mut u64, total_free: *mut u64) -> i32;
         }
-        let mut free_available: u64 = 0;
-        let mut total:          u64 = 0;
-        let mut total_free:     u64 = 0;
-        if GetDiskFreeSpaceExA(b"C:\\\0".as_ptr() as *const i8,
-            &mut free_available, &mut total, &mut total_free) != 0
-        {
-            return (total, total - total_free);
+        const DRIVE_UNKNOWN:   u32 = 0;
+        const DRIVE_NO_ROOT:   u32 = 1;
+        const DRIVE_REMOTE:    u32 = 4;
+        const DRIVE_CDROM:     u32 = 5;
+
+        let mask = GetLogicalDrives();
+        let mut disks = Vec::new();
+        for bit in 0..26u32 {
+            if mask & (1 << bit) == 0 {
+                continue;
+            }
+            let letter = b'A' + bit as u8;
+            // "X:\" followed by the C string terminator.
+            let root = [letter as i8, b':' as i8, b'\\' as i8, 0];
+            let kind = GetDriveTypeA(root.as_ptr());
+            if matches!(kind, DRIVE_UNKNOWN | DRIVE_NO_ROOT | DRIVE_REMOTE | DRIVE_CDROM) {
+                continue;
+            }
+            let mut free_available: u64 = 0;
+            let mut total:          u64 = 0;
+            let mut total_free:     u64 = 0;
+            if GetDiskFreeSpaceExA(root.as_ptr(), &mut free_available, &mut total, &mut total_free) == 0
+                || total == 0
+            {
+                continue;
+            }
+            disks.push(DiskUsage {
+                mount: format!("{}:", letter as char),
+                total,
+                used:  total.saturating_sub(total_free),
+            });
         }
+        return disks;
     }
     #[allow(unreachable_code)]
-    (0, 0)
+    Vec::new()
 }
 
+/// Prints one row per filesystem, using the same padded label and continuation
+/// indent as the other multi-line sections.
+///
+/// Args:
+///     disks: Filesystems to list, in display order.
+fn print_disk_usage(disks: &[DiskUsage]) {
+    const GAP: usize = 2;
+    let cols = LINE_WIDTH.saturating_sub(TABLE_INDENT_WIDTH + GAP);
+
+    // Pre-format so the column widths match the text actually printed.
+    let rows: Vec<(String, String)> = disks
+        .iter()
+        .map(|disk| {
+            // format_bytes calls 0 "Unknown", which is wrong for a measured disk.
+            let used = if disk.used == 0 { "0 B".to_string() } else { format_bytes(disk.used) };
+            let pct  = 100 * disk.used / disk.total;
+            (
+                disk.mount.clone(),
+                format!("{} / {} ({}%)", used, format_bytes(disk.total), pct),
+            )
+        })
+        .collect();
+
+    let mount_natural = rows
+        .iter()
+        .map(|(mount, _)| mount.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Mount".len());
+    let usage_natural = rows
+        .iter()
+        .map(|(_, usage)| usage.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("Used / Total".len());
+
+    // The numbers matter more than the path, so shorten the path column first.
+    let (mount_w, usage_w) = if mount_natural + usage_natural <= cols {
+        (mount_natural, usage_natural)
+    } else if usage_natural + 8 <= cols {
+        (cols - usage_natural, usage_natural)
+    } else {
+        let mount_w = cols / 3;
+        (mount_w, cols - mount_w)
+    };
+
+    let pad = TABLE_INDENT;
+    // File cabinet rather than the floppy disk emoji: it reads as bulk storage, and
+    // the U+FE0F variation selector forces the emoji presentation so it does not
+    // fall back to a monochrome outline on terminals that default to text style.
+    println!("🗄️ Hard Drives:");
+    println!();
+    println!("{}{:<mount_w$}  {}", pad, "Mount", "Used / Total");
+    println!("{}{}  {}", pad, "─".repeat(mount_w), "─".repeat(usage_w));
+    for (mount, usage) in &rows {
+        println!(
+            "{}{:<mount_w$}  {}",
+            pad,
+            truncate(mount, mount_w),
+            truncate(usage, usage_w),
+        );
+    }
+    println!();
+}
+
+/// Formats a byte count as a rounded, human-readable size.
+///
+/// Args:
+///     bytes: The size in bytes.
+///
+/// Returns:
+///     A string such as "13.4 GB", or "Unknown" when the count is zero.
 fn format_bytes(bytes: u64) -> String {
-    if bytes == 0 { return "Unknown".to_string(); }
+    if bytes == 0 {
+        return "Unknown".to_string();
+    }
     let units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
     let mut val = bytes as f64;
     let mut idx = 0;
@@ -1189,47 +1506,57 @@ fn print_system_info(info: &SystemInfo) {
         ram_line = format!("{} ({})", ram_line, info.ram_type);
     }
     println!("🧠 Total RAM:           {}", wrap_value(&ram_line, 24));
-    if info.disk_total > 0 {
-        let pct = 100 * info.disk_used / info.disk_total;
-        println!("💾 Disk Usage:          {} / {} ({}%)",
-            format_bytes(info.disk_used), format_bytes(info.disk_total), pct);
+
+    // Tables print their own heading, so the blank line goes inside each one.
+    if !info.disks.is_empty() {
+        print_disk_usage(&info.disks);
     }
     if !info.ip_addresses.is_empty() {
-        // Parse "interface=address" strings and detect address family
-        let entries: Vec<(&str, &str, &str)> = info.ip_addresses.iter()
-            .filter_map(|s| s.split_once('='))
-            .map(|(iface, addr)| (iface, addr, if addr.contains(':') { "IPv6" } else { "IPv4" }))
-            .collect();
-
-        // Column widths — at least as wide as the header labels.
-        // Total table content must fit in LINE_WIDTH - 24 (indent) = 40 cols.
-        // Layout: iface_w + 2 + addr_display_w = 40  →  iface_w + addr_display_w = 38
-        // addr_display_w includes the " (IPv4)"/" (IPv6)" suffix (7 chars).
-        const SUFFIX_LEN: usize = 7; // " (IPv4)".len()
-        const TABLE_COLS: usize = LINE_WIDTH - 24 - 2; // = 38
-
-        let iface_w_nat        = entries.iter().map(|(i, _, _)| i.len()).max().unwrap_or(0).max("Interface".len());
-        let addr_display_w_nat = entries.iter().map(|(_, a, _)| a.len() + SUFFIX_LEN).max().unwrap_or(0).max("Address".len());
-
-        // Shrink address column first (usually the longer one), then interface.
-        let (iface_w, addr_display_w) = if iface_w_nat + addr_display_w_nat <= TABLE_COLS {
-            (iface_w_nat, addr_display_w_nat)
-        } else if iface_w_nat <= TABLE_COLS / 3 {
-            (iface_w_nat, TABLE_COLS - iface_w_nat)
-        } else {
-            let iface_w = TABLE_COLS / 3;
-            (iface_w, TABLE_COLS - iface_w)
-        };
-
-        // 24 spaces — same indent used by all continuation value lines
-        let pad = "                        ";
-        println!("🌐 IP Addresses:");
-        println!("{}{:<iface_w$}  Address", pad, "Interface");
-        println!("{}{}  {}", pad, "─".repeat(iface_w), "─".repeat(addr_display_w));
-        for (iface, addr, typ) in &entries {
-            let suffix = if *typ == "IPv6" { " (IPv6)" } else { " (IPv4)" };
-            let addr_str = format!("{}{}", truncate(addr, addr_display_w.saturating_sub(SUFFIX_LEN)), suffix);
-            println!("{}{:<iface_w$}  {}", pad, truncate(iface, iface_w), addr_str);
-        }
+        print_ip_addresses(&info.ip_addresses);
     }
+}
+
+/// Prints one row per interface and address, with the address family alongside.
+///
+/// Args:
+///     addresses: Entries formatted as "interface=address", as built during detection.
+fn print_ip_addresses(addresses: &[String]) {
+    // Parse "interface=address" strings and detect address family.
+    let entries: Vec<(&str, &str, &str)> = addresses
+        .iter()
+        .filter_map(|s| s.split_once('='))
+        .map(|(iface, addr)| (iface, addr, if addr.contains(':') { "IPv6" } else { "IPv4" }))
+        .collect();
+
+    // Column widths — at least as wide as the header labels.
+    // Total table content must fit in LINE_WIDTH minus the indent and the gap.
+    // Layout: iface_w + 2 + addr_display_w = TABLE_COLS
+    // addr_display_w includes the " (IPv4)"/" (IPv6)" suffix (7 chars).
+    const SUFFIX_LEN: usize = 7; // " (IPv4)".len()
+    const TABLE_COLS: usize = LINE_WIDTH - TABLE_INDENT_WIDTH - 2;
+
+    let iface_w_nat        = entries.iter().map(|(i, _, _)| i.len()).max().unwrap_or(0).max("Interface".len());
+    let addr_display_w_nat = entries.iter().map(|(_, a, _)| a.len() + SUFFIX_LEN).max().unwrap_or(0).max("Address".len());
+
+    // Shrink address column first (usually the longer one), then interface.
+    let (iface_w, addr_display_w) = if iface_w_nat + addr_display_w_nat <= TABLE_COLS {
+        (iface_w_nat, addr_display_w_nat)
+    } else if iface_w_nat <= TABLE_COLS / 3 {
+        (iface_w_nat, TABLE_COLS - iface_w_nat)
+    } else {
+        let iface_w = TABLE_COLS / 3;
+        (iface_w, TABLE_COLS - iface_w)
+    };
+
+    let pad = TABLE_INDENT;
+    println!("🌐 IP Addresses:");
+    println!();
+    println!("{}{:<iface_w$}  Address", pad, "Interface");
+    println!("{}{}  {}", pad, "─".repeat(iface_w), "─".repeat(addr_display_w));
+    for (iface, addr, typ) in &entries {
+        let suffix = if *typ == "IPv6" { " (IPv6)" } else { " (IPv4)" };
+        let addr_str = format!("{}{}", truncate(addr, addr_display_w.saturating_sub(SUFFIX_LEN)), suffix);
+        println!("{}{:<iface_w$}  {}", pad, truncate(iface, iface_w), addr_str);
+    }
+    println!();
 }

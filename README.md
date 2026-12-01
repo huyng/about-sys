@@ -36,8 +36,18 @@ Information displayed:
 💻 CPU Cores:           10 (Apple M1 Pro)
 🖱️ GPU:                 AMD GPU
 🧠 Total RAM:           32.0 GB (DDR4-3200)
-💾 Disk Usage:          40.8 GB / 118.4 GB (34%)
-🌐 IP Addresses:        en0=192.168.1.2
+🗄️ Hard Drives:
+
+    Mount      Used / Total
+    ─────────  ─────────────────────────
+    /          40.8 GB / 118.4 GB (34%)
+    /mnt/data  512.1 GB / 1.8 TB (27%)
+
+🌐 IP Addresses:
+
+    Interface  Address
+    ─────────  ─────────────────
+    en0        192.168.1.2 (IPv4)
 
 ```
 
