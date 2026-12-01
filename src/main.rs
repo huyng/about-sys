@@ -6,7 +6,7 @@ use std::fs;
 #[cfg(unix)]
 use libc;
 
-const LINE_WIDTH: usize = 64;
+const LINE_WIDTH: usize = 70;
 
 struct SystemInfo {
     os_name:       String,
@@ -17,6 +17,7 @@ struct SystemInfo {
     cpu_cores:     usize,
     cpu_speed_mhz: f64,
     ram:           u64,
+    ram_type:      String,
     hostname:      String,
     is_termux:     bool,
     is_jailbroken: bool,
@@ -42,6 +43,7 @@ fn get_system_info() -> SystemInfo {
         distribution:  String::new(),
         cpu_speed_mhz: 0.0,
         ram:           0,
+        ram_type:      String::new(),
         is_termux:     false,
         is_jailbroken: false,
         ip_addresses:  Vec::new(),
@@ -65,6 +67,7 @@ fn get_system_info() -> SystemInfo {
     info.gpu_names     = detect_gpu_names();
     info.cpu_speed_mhz = detect_cpu_speed();
     info.ram           = detect_ram();
+    info.ram_type      = detect_ram_type();
     let (disk_total, disk_used) = detect_disk_usage();
     info.disk_total = disk_total;
     info.disk_used  = disk_used;
@@ -555,6 +558,189 @@ fn detect_ram_macos() -> u64 {
     0
 }
 
+// --- RAM type (DDR generation + speed) ---
+
+/// One memory module's spec as reported by the platform.
+struct RamModule {
+    /// Generation label such as "DDR4"; empty when the platform does not say.
+    kind:      String,
+    /// Transfer rate in MHz / MT/s; 0 when unknown.
+    speed_mhz: u32,
+}
+
+fn detect_ram_type() -> String {
+    let modules = match std::env::consts::OS {
+        "linux" | "android" => detect_ram_modules_linux(),
+        "macos" | "ios"     => detect_ram_modules_macos(),
+        "windows"           => detect_ram_modules_windows(),
+        _                   => Vec::new(),
+    };
+
+    let formatted = format_ram_modules(&modules);
+    if !formatted.is_empty() {
+        return formatted;
+    }
+
+    // Linux kernel exposes no SPD data to unprivileged users; dmidecode needs root.
+    // Kept parenthesis-free because this is shown inside "Total RAM: X (type)".
+    if std::env::consts::OS == "linux" {
+        return "Unknown, requires sudo".to_string();
+    }
+    "Unknown".to_string()
+}
+
+/// Joins distinct module specs into one line, e.g. "DDR4-3200" or "DDR5-6400, DDR5-4800".
+fn format_ram_modules(modules: &[RamModule]) -> String {
+    let mut specs: Vec<String> = Vec::new();
+    for module in modules {
+        let mut spec = module.kind.clone();
+        if module.speed_mhz > 0 {
+            spec = if spec.is_empty() {
+                format!("{} MHz", module.speed_mhz)
+            } else {
+                format!("{}-{}", spec, module.speed_mhz)
+            };
+        }
+        if !spec.is_empty() && !specs.contains(&spec) {
+            specs.push(spec);
+        }
+    }
+    specs.join(", ")
+}
+
+/// Reads the leading number from strings like "3200 MT/s" or "6400 MHz".
+/// Returns 0 for values such as "Unknown" or "Configured Clock Speed".
+fn parse_mhz(value: &str) -> u32 {
+    value
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+// dmidecode reads SPD data from the firmware tables and needs root. Without it there
+// is no unprivileged source for memory type on Linux, so this yields nothing.
+fn detect_ram_modules_linux() -> Vec<RamModule> {
+    let Ok(output) = std::process::Command::new("dmidecode")
+        .args(["-t", "memory"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_dmidecode_memory(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Extracts one module per "Memory Device" block, skipping empty slots.
+fn parse_dmidecode_memory(text: &str) -> Vec<RamModule> {
+    let mut modules = Vec::new();
+    let mut kind      = String::new();
+    let mut speed_mhz = 0;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "Memory Device" {
+            if !kind.is_empty() {
+                modules.push(RamModule { kind: kind.clone(), speed_mhz });
+            }
+            kind.clear();
+            speed_mhz = 0;
+        } else if let Some(value) = line.strip_prefix("Type: ") {
+            // Empty slots report "Unknown"; "Other" carries no useful detail.
+            if value != "Unknown" && value != "Other" {
+                kind = value.to_string();
+            }
+        } else if let Some(value) = line.strip_prefix("Speed: ") {
+            speed_mhz = parse_mhz(value);
+        }
+    }
+    if !kind.is_empty() {
+        modules.push(RamModule { kind, speed_mhz });
+    }
+    modules
+}
+
+// system_profiler is a stock macOS tool; it reports Type and Speed per memory slot.
+fn detect_ram_modules_macos() -> Vec<RamModule> {
+    let Ok(output) = std::process::Command::new("system_profiler")
+        .arg("SPMemoryDataType")
+        .output()
+    else {
+        return Vec::new();
+    };
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut modules   = Vec::new();
+    let mut kind      = String::new();
+    let mut speed_mhz = 0;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("Type: ") {
+            // A new slot starts here, so the previous slot is complete.
+            if !kind.is_empty() {
+                modules.push(RamModule { kind: kind.clone(), speed_mhz });
+            }
+            kind      = value.to_string();
+            speed_mhz = 0;
+        } else if let Some(value) = line.strip_prefix("Speed: ") {
+            speed_mhz = parse_mhz(value);
+        }
+    }
+    if !kind.is_empty() {
+        modules.push(RamModule { kind, speed_mhz });
+    }
+    modules
+}
+
+// SMBIOSMemoryType is a code; Speed is in MHz. Both come back one line per DIMM.
+fn detect_ram_modules_windows() -> Vec<RamModule> {
+    let Ok(output) = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_PhysicalMemory | ForEach-Object { \"$($_.SMBIOSMemoryType) $($_.Speed)\" }",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut modules = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(code) = fields.next().and_then(|c| c.parse().ok()) else {
+            continue;
+        };
+        let speed_mhz = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        modules.push(RamModule {
+            kind: smbios_memory_type_name(code).to_string(),
+            speed_mhz,
+        });
+    }
+    modules
+}
+
+/// Maps the SMBIOS memory type code reported by Windows to a generation name.
+fn smbios_memory_type_name(code: u32) -> &'static str {
+    match code {
+        18       => "DDR",
+        19 | 20   => "DDR2",
+        24       => "DDR3",
+        26       => "DDR4",
+        27       => "LPDDR",
+        28       => "LPDDR2",
+        29       => "LPDDR3",
+        30       => "LPDDR4",
+        34       => "DDR5",
+        35       => "LPDDR5",
+        _        => "",
+    }
+}
+
 // --- GPU ---
 
 fn detect_gpu_names() -> Vec<String> {
@@ -744,9 +930,9 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn print_system_info(info: &SystemInfo) {
-    println!("╔══════════════════════════════════════════════════════════════╗");
-    println!("║                    SYSTEM INFORMATION                        ║");
-    println!("╚══════════════════════════════════════════════════════════════╝");
+    println!("╔═════════════════════════════════════════════════════════════════════╗");
+    println!("║                        SYSTEM INFORMATION                           ║");
+    println!("╚═════════════════════════════════════════════════════════════════════╝");
     println!();
 
     // Labels are padded to 21 chars so values start at the same column.
@@ -774,7 +960,11 @@ fn print_system_info(info: &SystemInfo) {
             println!("                        {}", wrap_value(gpu, 24));
         }
     }
-    println!("🧠 Total RAM:           {}", format_bytes(info.ram));
+    let mut ram_line = format_bytes(info.ram);
+    if !info.ram_type.is_empty() {
+        ram_line = format!("{} ({})", ram_line, info.ram_type);
+    }
+    println!("🧠 Total RAM:           {}", wrap_value(&ram_line, 24));
     if info.disk_total > 0 {
         let pct = 100 * info.disk_used / info.disk_total;
         println!("💾 Disk Usage:          {} / {} ({}%)",

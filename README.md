@@ -35,7 +35,7 @@ Information displayed:
 📊 Endianness:          Little Endian
 💻 CPU Cores:           10
 🖱️ GPU:                 AMD GPU
-🧠 Total RAM:           32.0 GB
+🧠 Total RAM:           32.0 GB (DDR4-3200)
 💾 Disk Usage:          40.8 GB / 118.4 GB (34%)
 🌐 IP Addresses:        en0=192.168.1.2
 
