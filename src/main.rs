@@ -36,8 +36,48 @@ struct SystemInfo {
 }
 
 fn main() {
+    // Reading process arguments belongs here; everything below takes the choice as a value.
+    let format = match parse_args(std::env::args().skip(1)) {
+        Ok(format) => format,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
     let info = get_system_info();
-    print_system_info(&info);
+    print_system_info(&info, format);
+}
+
+/// How the collected information should be written to stdout.
+enum OutputFormat {
+    /// The aligned, human-readable block.
+    Text,
+    /// Machine-readable JSON.
+    Json,
+}
+
+/// Turns command line arguments into an output format.
+///
+/// Args:
+///     args: The arguments after the program name, in the order given.
+///
+/// Returns:
+///     The requested format, defaulting to Text when no flag is passed.
+///
+/// Raises:
+///     Nothing; an unusable argument comes back as the Err string to print.
+fn parse_args<I>(args: I) -> Result<OutputFormat, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut format = OutputFormat::Text;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => format = OutputFormat::Json,
+            other => return Err(format!("unknown argument: {other}\nusage: about [--json]")),
+        }
+    }
+    Ok(format)
 }
 
 fn get_system_info() -> SystemInfo {
@@ -1466,7 +1506,19 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-fn print_system_info(info: &SystemInfo) {
+/// Writes the system information in the requested format.
+///
+/// Args:
+///     info: The collected system information.
+///     format: Which rendering to write to stdout.
+fn print_system_info(info: &SystemInfo, format: OutputFormat) {
+    match format {
+        OutputFormat::Text => print_text(info),
+        OutputFormat::Json => print_json(info),
+    }
+}
+
+fn print_text(info: &SystemInfo) {
     println!("╔═════════════════════════════════════════════════════════════════════╗");
     println!("║                        SYSTEM INFORMATION                           ║");
     println!("╚═════════════════════════════════════════════════════════════════════╝");
@@ -1516,17 +1568,35 @@ fn print_system_info(info: &SystemInfo) {
     }
 }
 
+/// One detected network address, split from the "interface=address" storage form.
+struct IpEntry<'a> {
+    /// Interface the address belongs to, such as "en0".
+    interface: &'a str,
+    /// The address itself, without the interface prefix.
+    address:   &'a str,
+    /// "IPv4" or "IPv6", decided by the presence of a colon.
+    family:    &'static str,
+}
+
+/// Splits an "interface=address" entry and reports the address family.
+///
+/// Args:
+///     entry: A string as stored in `SystemInfo::ip_addresses`.
+///
+/// Returns:
+///     The split entry, or None when the string has no '=' separator.
+fn parse_ip_entry(entry: &str) -> Option<IpEntry<'_>> {
+    let (interface, address) = entry.split_once('=')?;
+    let family = if address.contains(':') { "IPv6" } else { "IPv4" };
+    Some(IpEntry { interface, address, family })
+}
+
 /// Prints one row per interface and address, with the address family alongside.
 ///
 /// Args:
 ///     addresses: Entries formatted as "interface=address", as built during detection.
 fn print_ip_addresses(addresses: &[String]) {
-    // Parse "interface=address" strings and detect address family.
-    let entries: Vec<(&str, &str, &str)> = addresses
-        .iter()
-        .filter_map(|s| s.split_once('='))
-        .map(|(iface, addr)| (iface, addr, if addr.contains(':') { "IPv6" } else { "IPv4" }))
-        .collect();
+    let entries: Vec<IpEntry> = addresses.iter().filter_map(|s| parse_ip_entry(s)).collect();
 
     // Column widths — at least as wide as the header labels.
     // Total table content must fit in LINE_WIDTH minus the indent and the gap.
@@ -1535,8 +1605,8 @@ fn print_ip_addresses(addresses: &[String]) {
     const SUFFIX_LEN: usize = 7; // " (IPv4)".len()
     const TABLE_COLS: usize = LINE_WIDTH - TABLE_INDENT_WIDTH - 2;
 
-    let iface_w_nat        = entries.iter().map(|(i, _, _)| i.len()).max().unwrap_or(0).max("Interface".len());
-    let addr_display_w_nat = entries.iter().map(|(_, a, _)| a.len() + SUFFIX_LEN).max().unwrap_or(0).max("Address".len());
+    let iface_w_nat        = entries.iter().map(|e| e.interface.len()).max().unwrap_or(0).max("Interface".len());
+    let addr_display_w_nat = entries.iter().map(|e| e.address.len() + SUFFIX_LEN).max().unwrap_or(0).max("Address".len());
 
     // Shrink address column first (usually the longer one), then interface.
     let (iface_w, addr_display_w) = if iface_w_nat + addr_display_w_nat <= TABLE_COLS {
@@ -1553,10 +1623,159 @@ fn print_ip_addresses(addresses: &[String]) {
     println!();
     println!("{}{:<iface_w$}  Address", pad, "Interface");
     println!("{}{}  {}", pad, "─".repeat(iface_w), "─".repeat(addr_display_w));
-    for (iface, addr, typ) in &entries {
-        let suffix = if *typ == "IPv6" { " (IPv6)" } else { " (IPv4)" };
-        let addr_str = format!("{}{}", truncate(addr, addr_display_w.saturating_sub(SUFFIX_LEN)), suffix);
-        println!("{}{:<iface_w$}  {}", pad, truncate(iface, iface_w), addr_str);
+    for entry in &entries {
+        let suffix = if entry.family == "IPv6" { " (IPv6)" } else { " (IPv4)" };
+        let addr_str = format!("{}{}", truncate(entry.address, addr_display_w.saturating_sub(SUFFIX_LEN)), suffix);
+        println!("{}{:<iface_w$}  {}", pad, truncate(entry.interface, iface_w), addr_str);
     }
     println!();
+}
+
+// --- JSON output ---
+
+/// Writes the system information as an indented JSON object.
+///
+/// Field names mirror `SystemInfo`, with `_bytes` added where the number is a byte
+/// count. Every field is always present, using an empty string, `0` or `[]` when a
+/// platform could not report it, so the shape stays stable for consumers.
+///
+/// Args:
+///     info: The collected system information.
+fn print_json(info: &SystemInfo) {
+    let indent = "  ";
+    let mut fields: Vec<String> = Vec::new();
+
+    let mut push = |name: &str, value: String| {
+        fields.push(format!("{indent}{}: {}", json_string(name), value));
+    };
+
+    push("os_name", json_string(&info.os_name));
+    push("os_version", json_string(&info.os_version));
+    push("distribution", json_string(&info.distribution));
+    push("arch", json_string(&info.arch));
+    push("hostname", json_string(&info.hostname));
+    push("is_termux", info.is_termux.to_string());
+    push("is_jailbroken", info.is_jailbroken.to_string());
+    push("cpu_cores", info.cpu_cores.to_string());
+    push("cpu_name", json_string(&info.cpu_name));
+    push("cpu_speed_mhz", json_number(info.cpu_speed_mhz));
+    push("ram_bytes", info.ram.to_string());
+    push("ram_type", json_string(&info.ram_type));
+    push("gpu_names", json_string_array(&info.gpu_names, indent));
+    push("disks", json_disks(&info.disks, indent));
+    push("ip_addresses", json_ip_addresses(&info.ip_addresses, indent));
+
+    println!("{{\n{}\n}}", fields.join(",\n"));
+}
+
+/// Escapes a string so it can sit inside JSON quotes.
+///
+/// Args:
+///     value: Any text, including control characters and quotes.
+///
+/// Returns:
+///     The text wrapped in double quotes, with `"`, `\` and control characters escaped.
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"'  => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            // Remaining control characters have no short form, so they go out as \u00XX.
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a float as a JSON number.
+///
+/// Args:
+///     value: The number to write.
+///
+/// Returns:
+///     The number as text, or 0 when it is not finite — JSON has no NaN or Infinity.
+fn json_number(value: f64) -> String {
+    if value.is_finite() { value.to_string() } else { "0".to_string() }
+}
+
+/// Renders a list of strings as a JSON array.
+///
+/// Args:
+///     values: The strings to write.
+///     indent: Indentation of the line the array belongs to; entries go one level deeper.
+///
+/// Returns:
+///     The array, on one line when empty and one entry per line otherwise.
+fn json_string_array(values: &[String], indent: &str) -> String {
+    if values.is_empty() {
+        return "[]".to_string();
+    }
+    let items: Vec<String> = values
+        .iter()
+        .map(|value| format!("{indent}  {}", json_string(value)))
+        .collect();
+    format!("[\n{}\n{indent}]", items.join(",\n"))
+}
+
+/// Renders the disks as a JSON array of objects.
+///
+/// Args:
+///     disks: Filesystems to write.
+///     indent: Indentation of the line the array belongs to; entries go one level deeper.
+///
+/// Returns:
+///     The array, on one line when empty and one object per disk otherwise.
+fn json_disks(disks: &[DiskUsage], indent: &str) -> String {
+    if disks.is_empty() {
+        return "[]".to_string();
+    }
+    let inner = format!("{indent}  ");
+    let mut items: Vec<String> = Vec::new();
+    for disk in disks {
+        // A measured disk with 0 bytes used is 0%, not an unknown value.
+        let percent = if disk.total > 0 { 100 * disk.used / disk.total } else { 0 };
+        let object = [
+            format!("{inner}  \"mount\": {}", json_string(&disk.mount)),
+            format!("{inner}  \"total_bytes\": {}", disk.total),
+            format!("{inner}  \"used_bytes\": {}", disk.used),
+            format!("{inner}  \"used_percent\": {}", percent),
+        ];
+        items.push(format!("{inner}{{\n{}\n{inner}}}", object.join(",\n")));
+    }
+    format!("[\n{}\n{indent}]", items.join(",\n"))
+}
+
+/// Renders the addresses as a JSON array of objects.
+///
+/// Args:
+///     addresses: Entries formatted as "interface=address".
+///     indent: Indentation of the line the array belongs to; entries go one level deeper.
+///
+/// Returns:
+///     The array, on one line when empty and one object per address otherwise.
+fn json_ip_addresses(addresses: &[String], indent: &str) -> String {
+    let entries: Vec<IpEntry> = addresses.iter().filter_map(|s| parse_ip_entry(s)).collect();
+    if entries.is_empty() {
+        return "[]".to_string();
+    }
+    let inner = format!("{indent}  ");
+    let mut items: Vec<String> = Vec::new();
+    for entry in &entries {
+        let object = [
+            format!("{inner}  \"interface\": {}", json_string(entry.interface)),
+            format!("{inner}  \"address\": {}", json_string(entry.address)),
+            format!("{inner}  \"family\": {}", json_string(entry.family)),
+        ];
+        items.push(format!("{inner}{{\n{}\n{inner}}}", object.join(",\n")));
+    }
+    format!("[\n{}\n{indent}]", items.join(",\n"))
 }
