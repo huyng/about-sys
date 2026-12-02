@@ -1447,11 +1447,15 @@ fn print_disk_usage(disks: &[DiskUsage]) {
 
 /// Formats a byte count as a rounded, human-readable size.
 ///
+/// Uses one decimal up to GB, and two from TB upward: at one decimal the rounding
+/// error on a terabyte is a tenth of a terabyte, which is enough to hide real
+/// differences between drive sizes.
+///
 /// Args:
 ///     bytes: The size in bytes.
 ///
 /// Returns:
-///     A string such as "13.4 GB", or "Unknown" when the count is zero.
+///     A string such as "13.4 GB" or "1.79 TB", or "Unknown" when the count is zero.
 fn format_bytes(bytes: u64) -> String {
     if bytes == 0 {
         return "Unknown".to_string();
@@ -1463,7 +1467,15 @@ fn format_bytes(bytes: u64) -> String {
         val /= 1024.0;
         idx += 1;
     }
-    if idx == 0 { format!("{} B", bytes) } else { format!("{:.1} {}", val, units[idx]) }
+    if idx == 0 {
+        return format!("{} B", bytes);
+    }
+    // TB is index 4; PB and EB sit above it and want the extra digit too.
+    if idx >= 4 {
+        format!("{:.2} {}", val, units[idx])
+    } else {
+        format!("{:.1} {}", val, units[idx])
+    }
 }
 
 /// Wraps a value string so each line fits within LINE_WIDTH - indent columns.

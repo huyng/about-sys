@@ -41,7 +41,7 @@ Information displayed:
     Mount      Used / Total
     ─────────  ─────────────────────────
     /          40.8 GB / 118.4 GB (34%)
-    /mnt/data  512.1 GB / 1.8 TB (27%)
+    /mnt/data  512.1 GB / 1.76 TB (27%)
 
 🌐 IP Addresses:
 
