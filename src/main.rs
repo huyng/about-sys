@@ -1268,7 +1268,8 @@ fn unescape_mount_path(path: &str) -> String {
 /// APFS splits the boot volume into /System/Volumes entries that repeat the same
 /// usage, and Xcode mounts its simulator runtimes as disk images under
 /// /Library/Developer. Those images are backed by a .dmg on another volume, so
-/// they are not separate drives.
+/// they are not separate drives. Disk images mounted elsewhere are caught by the
+/// device check in `detect_disks_macos` instead.
 ///
 /// Args:
 ///     mount: The mount point path from the filesystem table.
@@ -1288,6 +1289,52 @@ fn is_macos_internal_mount(mount: &str) -> bool {
     mount.starts_with("/System/Volumes/")
 }
 
+/// Returns the devices held by mounted disk images (DMGs, sparse bundles, ISOs).
+///
+/// A disk image mounts like a real volume, so the mount point and filesystem type
+/// look no different. The DiskImages framework knows what it attached, and
+/// `hdiutil info` reports the `/dev/disk*` entries each image occupies.
+///
+/// Returns:
+///     Device names such as "/dev/disk4s1". Empty when hdiutil cannot be run, in
+///     which case images are listed like ordinary volumes.
+#[cfg(target_os = "macos")]
+fn mounted_disk_image_devices() -> Vec<String> {
+    let output = match std::process::Command::new("hdiutil")
+        .args(["info", "-plist"])
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return Vec::new(),
+    };
+    parse_disk_image_devices(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Picks the `/dev/disk*` entries out of `hdiutil info -plist` output.
+///
+/// The output is XML whose device values are never escaped, so scanning for the
+/// device prefix is enough and no plist parser is needed.
+///
+/// Args:
+///     plist: Stdout of `hdiutil info -plist`.
+///
+/// Returns:
+///     Every device name found, in the order it was listed.
+/// Compiled for tests too, so the scan can be checked on any platform.
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn parse_disk_image_devices(plist: &str) -> Vec<String> {
+    let mut devices: Vec<String> = Vec::new();
+    let mut rest = plist;
+    while let Some(start) = rest.find("/dev/disk") {
+        rest = &rest[start..];
+        let end = rest.find('<').unwrap_or(rest.len());
+        devices.push(rest[..end].trim().to_string());
+        rest = &rest[end..];
+    }
+    devices
+}
+
 // getfsstat is the Apple equivalent of /proc/mounts. It cannot fail on permissions,
 // so one call for the count and one for the entries is enough.
 fn detect_disks_macos() -> Vec<DiskUsage> {
@@ -1304,6 +1351,8 @@ fn detect_disks_macos() -> Vec<DiskUsage> {
             return Vec::new();
         }
 
+        // One hdiutil call for the whole table rather than one per mount.
+        let image_devices = mounted_disk_image_devices();
         let mut disks: Vec<DiskUsage> = Vec::new();
         let mut seen_devices: Vec<String> = Vec::new();
 
@@ -1314,7 +1363,7 @@ fn detect_disks_macos() -> Vec<DiskUsage> {
             if is_pseudo_filesystem(&fstype) || seen_devices.iter().any(|seen| seen == &device) {
                 continue;
             }
-            if is_macos_internal_mount(&mount) {
+            if is_macos_internal_mount(&mount) || image_devices.contains(&device) {
                 continue;
             }
             let total = entry.f_bsize as u64 * entry.f_blocks as u64;
